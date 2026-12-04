@@ -1,0 +1,11 @@
+# Recorder databases hold real captured request/response bodies, including
+# real prompts and real data from whatever was tested locally — never commit
+# these. The docs/ folder has sanitized, hand-picked examples instead.
+gateway/data/
+mcp_server/data/
+*.db
+*.db-journal
+
+__pycache__/
+*.pyc
+.DS_Store

@@ -1,0 +1,93 @@
+# What the gateway can capture: full field reference
+
+Every field below exists in `gateway/data/gateway_calls.db` right now —
+this isn't a wishlist, it's what `gateway/recorder.py` actually writes
+(and, in two cases, what it defines but doesn't populate yet — called out
+explicitly where that's true, since a reference that overstates what's
+real isn't useful).
+
+There are two independent destinations for everything that happens at the
+gateway: the **stdout logs** (`docker compose logs gateway`, structured
+JSON, one line per event) and the **SQLite recorder** (queryable after the
+fact, survives container restarts). They overlap but aren't identical —
+the logs are the live stream; the DB is the queryable archive.
+
+## `calls` — one row per completed request (sync and streaming both land here)
+
+| Column | Populated by | Meaning |
+|---|---|---|
+| `id` | always | autoincrement primary key |
+| `trace_id` | always | correlation ID shared with the orchestrator's and MCP server's own logs — the thread that ties one multi-hop conversation together |
+| `ts` | always | when this call was submitted (ISO 8601, UTC) |
+| `model_id` | always | which Bedrock model handled it — the gateway's own config, never something the caller chose |
+| `mode` | always | `"sync"` or `"stream"` — the only thing that actually distinguishes the two write paths at query time |
+| `request_json` | always | the **complete** request body as sent to Bedrock (messages, toolConfig, inferenceConfig) |
+| `response_json` | on success | the complete Bedrock response (or, for streaming, the gateway's own reconstruction of it) |
+| `stop_reason` | on success | `end_turn`, `tool_use`, `max_tokens`, etc. — the control-flow signal the orchestrator branches on |
+| `input_tokens` / `output_tokens` | on success | straight from Bedrock's own `usage` block |
+| `duration_ms` | always | wall-clock time for the whole call |
+| `ttft_ms` | **streaming only** | time to first event — structurally impossible to produce for a sync call, since the whole response arrives atomically |
+| `error` | on failure | the exception string, when Bedrock itself errored |
+| `status`, `submitted_at`, `completed_at` | *defined, not populated* | added to the schema anticipating a two-phase (pending→completed) pattern at this table, same shape `batches` ended up using — nothing in the gateway's current code path writes to these three columns, since every `calls` row today is written in one shot, after the call already finished |
+
+## `chunks` — one row per raw Bedrock event (streaming only)
+
+| Column | Meaning |
+|---|---|
+| `id` | autoincrement primary key |
+| `trace_id` | joins back to the parent `calls` row — **not** a foreign key on `calls.id`, because chunks are written *during* the stream, before the consolidated `calls` row exists yet |
+| `chunk_index` | position within **this turn's** stream — resets to 0 every time a new `/v1/converse-stream` call opens, so it is *not* globally unique across a multi-turn trace; sort by `ts` if you need true cross-turn ordering |
+| `ts` | when this specific event arrived |
+| `event_json` | the raw Bedrock event, completely unmodified — `messageStart`, `contentBlockStart`, `contentBlockDelta`, `contentBlockStop`, `messageStop`, or the final `metadata` event |
+
+This is the one table that lets you replay a streamed response exactly as
+Bedrock produced it, fragment by fragment — including the "not valid JSON
+yet" intermediate states of a streamed tool call's input (see
+[02-streaming-flow.md](02-streaming-flow.md)).
+
+## `batches` — one row per submitted batch job
+
+| Column | Meaning |
+|---|---|
+| `batch_id` | primary key, generated at submission time |
+| `created_at` | when `POST /v1/batch` was called |
+| `completed_at` | set only once every item has finished — `NULL` while still processing |
+| `status` | `"processing"` or `"completed"` |
+| `item_count` | how many prompts were in the batch |
+
+## `batch_items` — one row per prompt within a batch
+
+| Column | Meaning |
+|---|---|
+| `id` | autoincrement primary key |
+| `batch_id` | which batch this item belongs to |
+| `item_index` | position within the batch — how you match a result back to the prompt that produced it |
+| `prompt` | the exact text submitted for this item |
+| `status` | `"pending"`, `"completed"`, or `"failed"` — mutated in place as the background worker gets to each item |
+| `response_text` | the model's answer, once completed |
+| `completed_at` | set independently per item, not all at once |
+
+`batches` and `batch_items` are the only tables in this project using a
+genuine **insert-then-update** pattern — every row starts as a stub and
+gets mutated later, on its own schedule, independent of any HTTP request
+still being open. Every other table (`calls`, `chunks`) is insert-only:
+written exactly once, with everything already known at write time.
+
+## The parallel source: stdout logs
+
+Everything above also has a corresponding log line, structured as JSON,
+one event per line:
+
+| Event | Where it fires |
+|---|---|
+| `inbound_request` | the instant a request body is received, before Bedrock is even called |
+| `model_response` | after a sync call completes, or after a stream fully closes |
+| `model_error` | Bedrock threw |
+| `batch_submitted` / `batch_item_completed` / `batch_item_failed` / `batch_completed` | the batch lifecycle |
+
+The logs are useful for watching things happen live (`docker compose logs
+-f gateway`); the SQLite tables are useful for asking questions about the
+past (`sqlite3 gateway/data/gateway_calls.db "SELECT ..."`). Neither
+replaces the other — the project captures both deliberately, since "what's
+happening right now" and "what happened last Tuesday" are different
+questions with different right tools.

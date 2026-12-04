@@ -1,0 +1,34 @@
+services:
+  mcp_server:
+    build: ./mcp_server
+    ports:
+      - "8000:8000"
+    environment:
+      - AWS_REGION=us-east-1
+      - MCP_RECORDER_DB_PATH=/data/mcp_tasks.db
+    volumes:
+      - ~/.aws:/root/.aws:ro
+      - ./mcp_server/data:/data
+
+  gateway:
+    build: ./gateway
+    ports:
+      - "8081:8080"
+    environment:
+      - AWS_REGION=us-east-1
+      - BEDROCK_MODEL_ID=${BEDROCK_MODEL_ID:-us.anthropic.claude-haiku-4-5-20251001-v1:0}
+      - RECORDER_DB_PATH=/data/gateway_calls.db
+    volumes:
+      - ~/.aws:/root/.aws:ro
+      - ./gateway/data:/data
+
+  orchestrator:
+    build: ./orchestrator
+    ports:
+      - "9000:9000"
+    environment:
+      - GATEWAY_URL=http://gateway:8080
+      - MCP_URL=http://mcp_server:8000/mcp
+    depends_on:
+      - gateway
+      - mcp_server
