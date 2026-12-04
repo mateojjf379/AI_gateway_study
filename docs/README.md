@@ -23,15 +23,20 @@ principle; the same shape of walkthrough would apply to any LLM gateway.
    of one blob — including a numeric literal split mid-digit across
    fragments, proving "not valid JSON until the last fragment lands"
    applies to numbers just as much as strings.
-3. **[Async tool flow](03-async-tool-flow.md)** — a tool call that returns
-   a task handle immediately while the real work finishes later in the
+3. **[Async tool flow](03-async-tool-flow.md)** — a *tool* that returns a
+   task handle immediately while the real work finishes later in the
    background. The gateway sees nothing unusual at all; every interesting
-   part happens one checkpoint over, invisibly to Bedrock.
-4. **[Batch flow](04-batch-flow.md)** — a completely different shape:
-   submit many prompts now, the real work happens independently in the
-   background, poll or check back later. No single request/response pair
-   to point at.
-5. **[What the gateway can capture](05-what-gateway-can-capture.md)** — a
+   part happens one checkpoint over (orchestrator↔MCP), invisibly to
+   Bedrock.
+4. **[Async Bedrock flow](04-async-bedrock-flow.md)** — the other async
+   case: Bedrock's own inference turn is the slow part this time, not a
+   tool. A different checkpoint (orchestrator↔gateway), a different
+   database, a genuinely different reason to wait — see the two side by
+   side at the end of this doc.
+5. **[Batch flow](05-batch-flow.md)** — a third shape again: submit many
+   prompts at once, the real work happens independently in the background,
+   poll or check back later. No single request/response pair to point at.
+6. **[What the gateway can capture](06-what-gateway-can-capture.md)** — a
    reference of every field the recorder actually stores, table by table,
    with which mode populates it and when.
 
@@ -41,7 +46,8 @@ The orchestrator never talks to Bedrock. It builds a request in Bedrock's
 own shape (`messages`, `toolConfig`, `inferenceConfig`), POSTs it to the
 gateway, and the gateway is the only thing in the system holding AWS
 credentials — it injects the model ID, calls Bedrock, and returns
-whatever Bedrock said. Three different ways to open that conversation
-(`/v1/converse`, `/v1/converse-stream`, `/v1/batch`) all funnel through
-this same chokepoint, which is what makes it possible to capture
-everything in one place regardless of which shape the call took.
+whatever Bedrock said. Four different ways to open that conversation
+(`/v1/converse`, `/v1/converse-stream`, `/v1/converse-async`, `/v1/batch`)
+all funnel through this same chokepoint, which is what makes it possible
+to capture everything in one place regardless of which shape the call
+took.

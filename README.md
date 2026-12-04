@@ -22,17 +22,19 @@ docs/           Step-by-step walkthroughs using real captured data
 docker-compose.yml
 ```
 
-## The four communication patterns this project actually tests
+## The five communication patterns this project actually tests
 
 A gateway that only handles "one request, one complete response" misses
-most of how real LLM traffic behaves. This project builds and records all
-four shapes a call can take:
+most of how real LLM traffic behaves. This project builds and records
+five shapes a call can take — including two genuinely different kinds of
+"async," which turned out not to be the same problem at all:
 
 | Mode | What it looks like | Recording pattern |
 |---|---|---|
 | **Sync** | one request, one complete response | insert once |
 | **Streaming** | one request, dozens of incremental events | insert every chunk live + one consolidated row at the end |
-| **Async tool calls** | a tool returns a task handle immediately; the real work finishes later in the background | insert pending, update in place — invisible to the model itself |
+| **Async tool calls** | a *tool* returns a task handle immediately; the real work finishes later in the background | insert pending, update in place, on the MCP server's own DB — invisible to the model itself |
+| **Async Bedrock calls** | the model's *own inference turn* is the slow part this time, not a tool | insert pending, update in place, on the gateway's own `calls` table |
 | **Batch** | submit many prompts at once, poll independently for results | two linked tables, each item updates on its own schedule |
 
 **[Read the full walkthroughs in `docs/`](docs/README.md)** — every JSON
@@ -54,7 +56,7 @@ docker compose up -d
 
 Needs AWS credentials with `bedrock:InvokeModel` for the inference profile
 in `docker-compose.yml`'s `BEDROCK_MODEL_ID`, mounted via `~/.aws`. See
-`docs/05-what-gateway-can-capture.md` for the recorder's full schema if
+`docs/06-what-gateway-can-capture.md` for the recorder's full schema if
 you want to query what gets captured yourself:
 
 ```sh

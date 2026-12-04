@@ -198,6 +198,70 @@ def record_call(
     conn.close()
 
 
+def create_async_call(trace_id: str, ts: str, model_id: str, request: dict) -> int:
+    """
+    Insert a pending row for a Bedrock call being handled asynchronously —
+    the first real use of calls.status/submitted_at/completed_at. The
+    row's own autoincrement id becomes the request_id the caller polls
+    with, the same way batch_id and task_id serve as their own handles
+    elsewhere in this project.
+    """
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.execute(
+        """INSERT INTO calls (trace_id, ts, model_id, mode, request_json, status, submitted_at)
+           VALUES (?, ?, ?, 'async', ?, 'processing', ?)""",
+        (trace_id, ts, model_id, json.dumps(request), ts),
+    )
+    call_id = cur.lastrowid
+    conn.commit()
+    conn.close()
+    return call_id
+
+
+def complete_async_call(
+    call_id: int,
+    response: dict | None = None,
+    stop_reason: str | None = None,
+    input_tokens: int | None = None,
+    output_tokens: int | None = None,
+    duration_ms: int | None = None,
+    error: str | None = None,
+):
+    now = datetime.now(timezone.utc).isoformat()
+    status = "failed" if error else "completed"
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(
+        """UPDATE calls SET status = ?, completed_at = ?, response_json = ?, stop_reason = ?,
+           input_tokens = ?, output_tokens = ?, duration_ms = ?, error = ? WHERE id = ?""",
+        (
+            status, now, json.dumps(response) if response is not None else None, stop_reason,
+            input_tokens, output_tokens, duration_ms, error, call_id,
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_async_call(call_id: int) -> dict | None:
+    conn = sqlite3.connect(DB_PATH)
+    row = conn.execute(
+        """SELECT id, trace_id, model_id, status, submitted_at, completed_at,
+           response_json, stop_reason, input_tokens, output_tokens, duration_ms, error
+           FROM calls WHERE id = ? AND mode = 'async'""",
+        (call_id,),
+    ).fetchone()
+    conn.close()
+    if not row:
+        return None
+    return {
+        "request_id": row[0], "trace_id": row[1], "model_id": row[2], "status": row[3],
+        "submitted_at": row[4], "completed_at": row[5],
+        "response": json.loads(row[6]) if row[6] else None,
+        "stop_reason": row[7], "input_tokens": row[8], "output_tokens": row[9],
+        "duration_ms": row[10], "error": row[11],
+    }
+
+
 def record_chunk(trace_id: str, chunk_index: int, ts: str, event: dict):
     conn = sqlite3.connect(DB_PATH)
     conn.execute(

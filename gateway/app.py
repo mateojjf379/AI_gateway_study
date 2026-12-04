@@ -259,6 +259,68 @@ async def get_batch_status(batch_id: str):
     return JSONResponse(content=batch)
 
 
+# A single Bedrock turn that's too slow (heavy reasoning, huge context, a
+# throttled/overloaded model) is a different problem from an MCP tool
+# being slow: here, Bedrock itself is the thing taking a while, and
+# there's no tool call hiding the delay — the delay *is* the model call.
+# Same submit-now/poll-later shape as batch, just for one call instead of
+# many, and — unlike batch — this path supports toolConfig, since a single
+# turn going async still needs to be able to request tools normally.
+# ASYNC_CALL_DELAY_SECONDS is purely so the "still processing" state is
+# observable in a demo where Bedrock itself usually answers in under a
+# second; the Bedrock call and its response are completely real.
+ASYNC_CALL_DELAY_SECONDS = 5
+_background_async_calls: set[asyncio.Task] = set()
+
+
+async def _process_async_call(call_id: int, trace_id: str, kwargs: dict):
+    await asyncio.sleep(ASYNC_CALL_DELAY_SECONDS)
+    t0 = time.time()
+    try:
+        response = await asyncio.to_thread(bedrock.converse, **kwargs)
+        duration_ms = round((time.time() - t0) * 1000)
+        response.pop("ResponseMetadata", None)
+        log_event("model_response", trace_id, stop_reason=response.get("stopReason"),
+                  duration_ms=duration_ms, response=response, mode="async")
+        usage = response.get("usage", {})
+        recorder.complete_async_call(
+            call_id, response=response, stop_reason=response.get("stopReason"),
+            input_tokens=usage.get("inputTokens"), output_tokens=usage.get("outputTokens"),
+            duration_ms=duration_ms,
+        )
+    except Exception as e:
+        duration_ms = round((time.time() - t0) * 1000)
+        log_event("model_error", trace_id, error=str(e), duration_ms=duration_ms, mode="async")
+        recorder.complete_async_call(call_id, error=str(e), duration_ms=duration_ms)
+
+
+@app.post("/v1/converse-async")
+async def submit_async_call(request: Request, x_trace_id: str | None = Header(default=None)):
+    trace_id = x_trace_id or str(uuid.uuid4())
+    body = await request.json()
+    ts = datetime.now(timezone.utc).isoformat()
+    log_event("inbound_request", trace_id, model=MODEL_ID, request=body, mode="async")
+
+    kwargs = build_kwargs(body)
+    call_id = recorder.create_async_call(trace_id, ts, MODEL_ID, body)
+    log_event("async_bedrock_submitted", trace_id, request_id=call_id)
+
+    task = asyncio.create_task(_process_async_call(call_id, trace_id, kwargs))
+    _background_async_calls.add(task)
+    task.add_done_callback(_background_async_calls.discard)
+
+    return JSONResponse(content={"request_id": call_id, "status": "processing"},
+                         headers={"X-Trace-Id": trace_id})
+
+
+@app.get("/v1/converse-async/{request_id}")
+async def get_async_call_status(request_id: int):
+    call = recorder.get_async_call(request_id)
+    if not call:
+        return JSONResponse(status_code=404, content={"error": f"unknown request_id: {request_id}"})
+    return JSONResponse(content=call)
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok", "model_id": MODEL_ID}

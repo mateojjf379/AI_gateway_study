@@ -35,9 +35,17 @@ MAX_TURNS = int(os.environ.get("MAX_TURNS", 6))
 # never sees it as a callable tool. The model only ever sees
 # start_integrity_scan and eventually a toolResult; the polling dance in
 # between is invisible to it, entirely an orchestrator-side concern.
+#
+# Two separate async flows live in this file, deliberately not sharing
+# code: MCP_TASK_* polls the MCP server when a *tool* is slow (the model
+# asked for a tool, Bedrock answered instantly, the tool itself takes a
+# while). BEDROCK_ASYNC_* polls the gateway when Bedrock's *own inference
+# turn* is slow — a different checkpoint, a different reason to wait.
 INTERNAL_ONLY_TOOLS = {"get_scan_status"}
-POLL_INTERVAL_SECONDS = 2
-MAX_POLL_ATTEMPTS = 10
+MCP_TASK_POLL_INTERVAL_SECONDS = 2
+MCP_TASK_MAX_POLL_ATTEMPTS = 10
+BEDROCK_ASYNC_POLL_INTERVAL_SECONDS = 1
+BEDROCK_ASYNC_MAX_POLL_ATTEMPTS = 15
 
 
 def log_event(event: str, trace_id: str, **fields):
@@ -105,8 +113,8 @@ async def call_mcp_tool_with_polling(trace_id: str, name: str, arguments: dict) 
     if isinstance(result, dict) and result.get("status") == "working" and "task_id" in result:
         task_id = result["task_id"]
         log_event("async_task_poll_start", trace_id, tool=name, task_id=task_id)
-        for attempt in range(1, MAX_POLL_ATTEMPTS + 1):
-            await asyncio.sleep(POLL_INTERVAL_SECONDS)
+        for attempt in range(1, MCP_TASK_MAX_POLL_ATTEMPTS + 1):
+            await asyncio.sleep(MCP_TASK_POLL_INTERVAL_SECONDS)
             poll_result = await call_mcp_tool(trace_id, "get_scan_status", {"task_id": task_id})
             log_event("async_task_poll", trace_id, tool=name, task_id=task_id,
                       attempt=attempt, status=poll_result.get("status"))
@@ -132,6 +140,84 @@ async def call_gateway(trace_id: str, messages: list, tool_config: list[dict]) -
         data = resp.json()
         log_event("gateway_response", trace_id, stop_reason=data.get("stopReason"))
         return data
+
+
+async def call_gateway_async(trace_id: str, messages: list, tool_config: list[dict]) -> dict:
+    """
+    The Bedrock-side async flow: submit one turn to /v1/converse-async,
+    get a request_id back immediately, poll /v1/converse-async/{id} until
+    the gateway's own background call to Bedrock finishes. Unlike
+    call_mcp_tool_with_polling, there's no "model never sees this" trick
+    here — this polling *is* how the orchestrator gets its answer for the
+    turn; it's just polling the gateway instead of calling it once and
+    blocking on the HTTP response.
+    """
+    body = {
+        "messages": messages,
+        "toolConfig": {"tools": tool_config} if tool_config else None,
+        "inferenceConfig": {"maxTokens": 1024, "temperature": 0.3},
+    }
+    body = {k: v for k, v in body.items() if v is not None}
+    log_event("gateway_request", trace_id, body=body, mode="async")
+
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        resp = await client.post(f"{GATEWAY_URL}/v1/converse-async", json=body, headers={"X-Trace-Id": trace_id})
+        resp.raise_for_status()
+        request_id = resp.json()["request_id"]
+        log_event("async_bedrock_submit", trace_id, request_id=request_id)
+
+        for attempt in range(1, BEDROCK_ASYNC_MAX_POLL_ATTEMPTS + 1):
+            await asyncio.sleep(BEDROCK_ASYNC_POLL_INTERVAL_SECONDS)
+            poll_resp = await client.get(f"{GATEWAY_URL}/v1/converse-async/{request_id}")
+            poll_resp.raise_for_status()
+            status_data = poll_resp.json()
+            log_event("async_bedrock_poll", trace_id, request_id=request_id,
+                      attempt=attempt, status=status_data["status"])
+            if status_data["status"] == "completed":
+                log_event("gateway_response", trace_id, stop_reason=status_data.get("stop_reason"), mode="async")
+                return status_data["response"]
+            if status_data["status"] == "failed":
+                raise RuntimeError(f"Bedrock call failed: {status_data.get('error')}")
+
+        raise TimeoutError(f"polling timed out waiting for request_id {request_id}")
+
+
+async def run_conversation_async(prompt: str) -> dict:
+    trace_id = str(uuid.uuid4())
+    log_event("conversation_start", trace_id, prompt=prompt, mode="async")
+
+    tool_config = await discover_tools(trace_id)
+    messages = [{"role": "user", "content": [{"text": prompt}]}]
+
+    for turn in range(MAX_TURNS):
+        response = await call_gateway_async(trace_id, messages, tool_config)
+        assistant_message = response["output"]["message"]
+        messages.append(assistant_message)
+        stop_reason = response.get("stopReason")
+
+        if stop_reason != "tool_use":
+            final_text = "".join(
+                block.get("text", "") for block in assistant_message["content"] if "text" in block
+            )
+            log_event("conversation_end", trace_id, turns=turn + 1, final_text=final_text, mode="async")
+            return {"trace_id": trace_id, "turns": turn + 1, "answer": final_text}
+
+        tool_results_content = []
+        for block in assistant_message["content"]:
+            if "toolUse" not in block:
+                continue
+            tool_use = block["toolUse"]
+            result = await call_mcp_tool_with_polling(trace_id, tool_use["name"], tool_use.get("input", {}))
+            tool_results_content.append({
+                "toolResult": {
+                    "toolUseId": tool_use["toolUseId"],
+                    "content": [{"json": result}] if isinstance(result, dict) else [{"text": str(result)}],
+                }
+            })
+        messages.append({"role": "user", "content": tool_results_content})
+
+    log_event("conversation_end", trace_id, turns=MAX_TURNS, final_text=None, mode="async", note="max turns reached")
+    return {"trace_id": trace_id, "turns": MAX_TURNS, "answer": None, "note": "max turns reached"}
 
 
 async def run_conversation(prompt: str) -> dict:
@@ -309,6 +395,11 @@ async def chat(req: ChatRequest):
 @app.post("/chat/stream")
 async def chat_stream(req: ChatRequest):
     return StreamingResponse(run_conversation_stream(req.prompt), media_type="application/x-ndjson")
+
+
+@app.post("/chat/async")
+async def chat_async(req: ChatRequest):
+    return await run_conversation_async(req.prompt)
 
 
 @app.get("/health")
