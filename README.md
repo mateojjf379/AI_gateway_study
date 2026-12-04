@@ -54,7 +54,7 @@ docker compose up -d
 
 Needs AWS credentials with `bedrock:InvokeModel` for the inference profile
 in `docker-compose.yml`'s `BEDROCK_MODEL_ID`, mounted via `~/.aws`. See
-`docs/04-what-gateway-can-capture.md` for the recorder's full schema if
+`docs/05-what-gateway-can-capture.md` for the recorder's full schema if
 you want to query what gets captured yourself:
 
 ```sh

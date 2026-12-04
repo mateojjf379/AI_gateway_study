@@ -67,11 +67,37 @@ yet" intermediate states of a streamed tool call's input (see
 | `response_text` | the model's answer, once completed |
 | `completed_at` | set independently per item, not all at once |
 
-`batches` and `batch_items` are the only tables in this project using a
-genuine **insert-then-update** pattern — every row starts as a stub and
-gets mutated later, on its own schedule, independent of any HTTP request
-still being open. Every other table (`calls`, `chunks`) is insert-only:
-written exactly once, with everything already known at write time.
+`batches` and `batch_items` are the only tables **in the gateway's own
+database** using a genuine **insert-then-update** pattern — every row
+starts as a stub and gets mutated later, on its own schedule, independent
+of any HTTP request still being open. Every other table here (`calls`,
+`chunks`) is insert-only: written exactly once, with everything already
+known at write time.
+
+The same insert-then-update shape shows up a second time in this project,
+but **not in this database**: the MCP server keeps its own small SQLite
+file (`mcp_server/data/mcp_tasks.db`) for async tool calls, since that's a
+different checkpoint entirely (orchestrator↔MCP, not orchestrator↔gateway)
+with its own pending→completed lifecycle. See
+[03-async-tool-flow.md](03-async-tool-flow.md) for that one — it's
+deliberately a separate database because it's a separate service's
+concern, not an oversight.
+
+## A note on tool argument variety
+
+Every JSON Schema shape referenced in these docs (`enum` via `Literal`,
+`minimum`/`maximum` via `Annotated[int, Field(...)]`, `boolean`, `number`)
+was derived automatically by the MCP SDK from plain Python type hints on
+the tool functions in `mcp_server/server.py` — nothing in `request_json`
+was hand-written JSON. If you're checking what the gateway captured for a
+specific tool's schema, the fastest way is querying the `calls` table's
+`request_json` directly, since the full `toolConfig` the orchestrator sent
+is sitting right there in every row:
+
+```sh
+sqlite3 gateway/data/gateway_calls.db \
+  "SELECT request_json FROM calls ORDER BY id DESC LIMIT 1;" | python3 -m json.tool
+```
 
 ## The parallel source: stdout logs
 

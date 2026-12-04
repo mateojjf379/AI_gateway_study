@@ -1,77 +1,91 @@
 # Sync flow: one request, one complete response
 
-Real trace from this project: `trace_id = 04a1f88a-ab49-4465-a820-e365b2976f13`,
-prompt `"What time is it?"`. This trace needed two full round trips through
-the gateway (`calls` table ids 1 and 2) — one where the model asked for a
-tool, one where it gave its final answer. Every JSON block below is the
-actual `request_json`/`response_json` recorded for those two rows.
+Real trace: `trace_id = eb629343-ae70-42d1-97a8-7b090dd44d41`, prompt
+`"What time is it in London right now, in 24-hour format? Also, separately,
+convert 100 USD to GBP."` — deliberately asking for **two different tools
+with two different argument shapes in the same turn**, so the capture
+shows Bedrock requesting heterogeneous tool calls together, not just one
+tool repeated. Every JSON block below is the actual `request_json`/
+`response_json` recorded for this trace's two `calls` rows (ids 10, 11).
 
 ## Step 1 — the orchestrator builds a request
 
-The orchestrator never sends your raw prompt to the gateway by itself. It
-wraps it in Bedrock's own message shape, and attaches the full tool catalog
-it got from the MCP server a moment earlier (`list_tools`) — the gateway
-has no idea what tools exist; the orchestrator tells it, on every single
-call:
+The orchestrator wraps the prompt in Bedrock's message shape and attaches
+the **full tool catalog** from the MCP server — five tools now, each with
+a genuinely different input schema shape:
 
 ```json
 {
   "messages": [
-    { "role": "user", "content": [{ "text": "What time is it?" }] }
+    { "role": "user", "content": [{ "text": "What time is it in London right now, in 24-hour format? Also, separately, convert 100 USD to GBP." }] }
   ],
   "toolConfig": {
     "tools": [
       {
         "toolSpec": {
           "name": "get_time",
-          "description": "Get the current time. tz is accepted but only UTC is actually returned in this demo.",
+          "description": "Get the current time in a named location (e.g. \"Tokyo\", \"New York\", \"UTC\"), formatted as requested.",
           "inputSchema": { "json": { "type": "object", "title": "get_timeArguments",
-            "properties": { "tz": { "type": "string", "default": "UTC", "title": "Tz" } } } }
+            "properties": {
+              "location": { "type": "string", "title": "Location" },
+              "fmt": { "type": "string", "title": "Fmt", "default": "iso", "enum": ["iso", "12h", "24h"] }
+            },
+            "required": ["location"] } }
+        }
+      },
+      {
+        "toolSpec": {
+          "name": "convert_currency",
+          "description": "Convert an amount between currencies using fixed demo exchange rates (not live market rates).",
+          "inputSchema": { "json": { "type": "object", "title": "convert_currencyArguments",
+            "properties": {
+              "amount": { "type": "number", "title": "Amount" },
+              "from_currency": { "type": "string", "title": "From Currency" },
+              "to_currency": { "type": "string", "title": "To Currency" }
+            },
+            "required": ["amount", "from_currency", "to_currency"] } }
+        }
+      },
+      {
+        "toolSpec": {
+          "name": "roll_dice",
+          "description": "Roll `count` dice with `sides` sides each and return every roll plus the total.",
+          "inputSchema": { "json": { "type": "object", "title": "roll_diceArguments",
+            "properties": {
+              "sides": { "type": "integer", "title": "Sides", "default": 6, "minimum": 2, "maximum": 100 },
+              "count": { "type": "integer", "title": "Count", "default": 1, "minimum": 1, "maximum": 20 }
+            } } }
         }
       },
       {
         "toolSpec": {
           "name": "get_s3_bucket_info",
-          "description": "Look up real, current size (GB) and object count for an S3 bucket using CloudWatch storage metrics.",
+          "description": "Look up real, current size (GB) and object count for an S3 bucket using CloudWatch storage metrics. If include_all_storage_classes is false, only Standard storage is summed; if true, every storage class (including Deep Archive) is included.",
           "inputSchema": { "json": { "type": "object", "title": "get_s3_bucket_infoArguments",
-            "properties": { "bucket_name": { "type": "string", "title": "Bucket Name" } },
+            "properties": {
+              "bucket_name": { "type": "string", "title": "Bucket Name" },
+              "include_all_storage_classes": { "type": "boolean", "title": "Include All Storage Classes", "default": false }
+            },
             "required": ["bucket_name"] } }
         }
-      }
+      },
+      { "toolSpec": { "...": "start_integrity_scan — see 03-async-tool-flow.md" } }
     ]
   },
   "inferenceConfig": { "maxTokens": 1024, "temperature": 0.3 }
 }
 ```
 
-Notice there's **no `modelId` anywhere in this body.** The orchestrator
-doesn't choose the model — only the gateway does, from its own
-`BEDROCK_MODEL_ID` environment variable. This request gets POSTed to
-`gateway:8080/v1/converse` with a `X-Trace-Id` header carrying
-`04a1f88a-...` — the correlation ID that ties this whole multi-turn
-exchange together across every log line and DB row.
+Notice the schema variety just from Python type hints: `Literal["iso",
+"12h", "24h"]` became a JSON Schema `enum`; `Annotated[int, Field(ge=2,
+le=100)]` became `minimum`/`maximum`; plain `bool` became `boolean`; plain
+`float` became `number`. The MCP SDK derived all of this automatically —
+nothing here was hand-written as JSON.
 
-## Step 2 — the gateway receives it and calls Bedrock
+As always, **no `modelId` anywhere in this body** — only the gateway
+injects that, from its own config.
 
-The gateway logs the inbound body exactly as received (this is the
-`inbound_request` event you'd see in `docker compose logs gateway`), then
-builds the real `boto3` call:
-
-```python
-kwargs = {
-    "modelId": "us.anthropic.claude-haiku-4-5-20251001-v1:0",  # injected here, not in the request body
-    "messages": body["messages"],
-    "toolConfig": body["toolConfig"],
-    "inferenceConfig": body["inferenceConfig"],
-}
-response = bedrock.converse(**kwargs)
-```
-
-This is a **blocking** call — the gateway's handler suspends until Bedrock
-sends back the complete answer. No partial state, nothing to act on until
-it's fully done.
-
-## Step 3 — Bedrock responds
+## Step 2 — Bedrock responds with two parallel tool calls
 
 ```json
 {
@@ -81,9 +95,17 @@ it's fully done.
       "content": [
         {
           "toolUse": {
-            "toolUseId": "tooluse_WT2d2aDtTJ6EyPpED0SF32",
+            "toolUseId": "tooluse_gUyta3ZLcH4Q38yZV0zhpl",
             "name": "get_time",
-            "input": {},
+            "input": { "location": "London", "fmt": "24h" },
+            "type": "tool_use"
+          }
+        },
+        {
+          "toolUse": {
+            "toolUseId": "tooluse_83V1aamztqGM7W8yIEZwUz",
+            "name": "convert_currency",
+            "input": { "amount": 100, "from_currency": "USD", "to_currency": "GBP" },
             "type": "tool_use"
           }
         }
@@ -91,63 +113,51 @@ it's fully done.
     }
   },
   "stopReason": "tool_use",
-  "usage": { "inputTokens": 697, "outputTokens": 37, "totalTokens": 734, "cacheReadInputTokens": 0, "cacheWriteInputTokens": 0 },
-  "metrics": { "latencyMs": 555 }
+  "usage": { "inputTokens": 1200, "outputTokens": 148, "totalTokens": 1348, "cacheReadInputTokens": 0, "cacheWriteInputTokens": 0 },
+  "metrics": { "latencyMs": 993 }
 }
 ```
 
-`stopReason: "tool_use"` is the entire control-flow signal. The gateway
-doesn't interpret it — it just logs this whole response (`model_response`
-event) and writes one row into the `calls` table (`id=1`, `stop_reason=
-tool_use`, `input_tokens=697`, `output_tokens=37`, `duration_ms=555`),
-then returns this exact JSON back to the orchestrator, unmodified.
+One `stopReason: "tool_use"`, but **two** `toolUse` blocks, each with its
+own `toolUseId` and its own argument shape — `{location, fmt}` next to
+`{amount, from_currency, to_currency}`. The gateway doesn't need to treat
+these any differently; it logs and records this whole response exactly as
+received (`calls` row `id=10`).
 
-## Step 4 — the orchestrator acts on it (outside the gateway)
+## Step 3 — the orchestrator calls both tools (outside the gateway)
 
-The orchestrator sees `stop_reason == "tool_use"`, pulls the `toolUse`
-block out, and calls `get_time` on the MCP server — **this hop never
-touches the gateway at all**; it's the other checkpoint in this project
-(orchestrator↔MCP), logged separately. The MCP server returns
-`{"result": "2026-12-03T19:23:05.185483+00:00"}`.
+Both calls happen at the orchestrator↔MCP checkpoint, not through the
+gateway:
+- `get_time({"location": "London", "fmt": "24h"})` → `{"location": "London", "timezone": "Europe/London", "format": "24h", "time": "02:06:43"}`
+- `convert_currency({"amount": 100, "from_currency": "USD", "to_currency": "GBP"})` → `{"amount": 100.0, "from_currency": "USD", "to_currency": "GBP", "converted_amount": 79.0, "rate_used": 0.79, "note": "synthetic fixed exchange rates for this demo, not live market rates"}`
 
-## Step 5 — a second, independent request opens the next turn
-
-Bedrock is stateless between calls — the orchestrator has to resend the
-**entire** conversation so far, now with the assistant's tool call and the
-tool's result appended:
+## Step 4 — a second request carries both results back
 
 ```json
 {
-  "messages": [
-    { "role": "user", "content": [{ "text": "What time is it?" }] },
+  "role": "user",
+  "content": [
     {
-      "role": "assistant",
-      "content": [
-        { "toolUse": { "toolUseId": "tooluse_WT2d2aDtTJ6EyPpED0SF32", "name": "get_time", "input": {}, "type": "tool_use" } }
-      ]
+      "toolResult": {
+        "toolUseId": "tooluse_gUyta3ZLcH4Q38yZV0zhpl",
+        "content": [{ "json": { "location": "London", "timezone": "Europe/London", "format": "24h", "time": "02:06:43" } }]
+      }
     },
     {
-      "role": "user",
-      "content": [
-        {
-          "toolResult": {
-            "toolUseId": "tooluse_WT2d2aDtTJ6EyPpED0SF32",
-            "content": [{ "json": { "result": "2026-12-03T19:23:05.185483+00:00" } }]
-          }
-        }
-      ]
+      "toolResult": {
+        "toolUseId": "tooluse_83V1aamztqGM7W8yIEZwUz",
+        "content": [{ "json": { "amount": 100.0, "from_currency": "USD", "to_currency": "GBP", "converted_amount": 79.0, "rate_used": 0.79, "note": "synthetic fixed exchange rates for this demo, not live market rates" } }]
+      }
     }
-  ],
-  "toolConfig": { "...": "same tools list as turn 1" },
-  "inferenceConfig": { "maxTokens": 1024, "temperature": 0.3 }
+  ]
 }
 ```
 
-The `toolResult.toolUseId` has to match the exact ID Bedrock generated in
-turn 1 — that's the only thing that tells Bedrock which of its own
-(potentially several, parallel) tool calls this result answers.
+Each `toolResult.toolUseId` matches back to the exact call Bedrock made —
+this is the only mechanism that keeps two simultaneous tool calls from
+getting their results crossed.
 
-## Step 6 — Bedrock gives the final answer
+## Step 5 — Bedrock gives the final answer
 
 ```json
 {
@@ -155,33 +165,31 @@ turn 1 — that's the only thing that tells Bedrock which of its own
     "message": {
       "role": "assistant",
       "content": [
-        { "text": "The current time is **2026-12-03 at 19:23:05 UTC** (7:23 PM and 5 seconds)." }
+        { "text": "Here are the results:\n\n**Current time in London:** 02:06:43 (24-hour format)\n\n**Currency conversion:** 100 USD = 79 GBP (using a fixed exchange rate of 0.79)\n\nNote: The currency conversion uses fixed demo exchange rates, not live market rates." }
       ]
     }
   },
   "stopReason": "end_turn",
-  "usage": { "inputTokens": 769, "outputTokens": 37, "totalTokens": 806, "cacheReadInputTokens": 0, "cacheWriteInputTokens": 0 },
-  "metrics": { "latencyMs": 515 }
+  "usage": { "inputTokens": 1487, "outputTokens": 73, "totalTokens": 1560, "cacheReadInputTokens": 0, "cacheWriteInputTokens": 0 },
+  "metrics": { "latencyMs": 718 }
 }
 ```
 
-The gateway records this as `calls` row `id=2` (`stop_reason=end_turn`),
-and this time the orchestrator sees a non-`tool_use` stop reason, extracts
-the text, and the conversation ends — two gateway round trips total for
-one user-facing answer.
+Correctly answers both parts, and faithfully repeats the "fixed demo
+rate" caveat the tool returned — it didn't just use the number, it
+preserved the caveat attached to it.
 
-## What the gateway actually captured, end to end
+## What the gateway captured, end to end
 
 | | Turn 1 | Turn 2 |
 |---|---|---|
-| `calls.id` | 1 | 2 |
-| `stop_reason` | `tool_use` | `end_turn` |
-| `input_tokens` / `output_tokens` | 697 / 37 | 769 / 37 |
-| `duration_ms` | 555 | 515 |
-| Full request/response JSON | ✅ stored | ✅ stored |
+| `calls.id` | 10 | 11 |
+| `stop_reason` | `tool_use` (×2 parallel calls) | `end_turn` |
+| `input_tokens` / `output_tokens` | 1200 / 148 | 1487 / 73 |
+| `duration_ms` | 1022 | 741 |
 
-Two rows, two complete JSON bodies each, one `trace_id` linking them — and
-notably, the gateway captured **zero** information about the MCP tool call
-itself (what `get_time` actually did, how long it took). That happened at
-a different checkpoint entirely; see the orchestrator's own logs
-(`mcp_request`/`mcp_response` events) for that side of the story.
+Two gateway round trips, same as the simplest single-tool case — the
+gateway's job doesn't get harder when the model asks for more tools at
+once; it's still just "log the body, call Bedrock, log what comes back."
+All the complexity of matching two results to two calls lives in the
+orchestrator, at the other checkpoint.
