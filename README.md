@@ -43,21 +43,40 @@ body in there is a real captured example, not an invented one.
 ## Why build the gateway this thin
 
 Commercial AI gateways (and this project's actual inspiration — Helicone,
-Langfuse) bundle auth, rate limiting, caching, guardrails, and multi-model
-routing on top of the proxy. None of that is here on purpose: the goal was
-observability first, so the gateway stays a deliberately minimal
-pass-through with a recorder bolted on, not a feature-complete product.
+Langfuse) bundle rate limiting, caching, guardrails, and multi-model
+routing on top of the proxy. Most of that is still deliberately absent —
+the goal was observability first, a minimal pass-through with a recorder
+bolted on, not a feature-complete product. **Authentication is the one
+exception**: every endpoint now requires a registered agent's API key, not
+because this needed to be a secure product, but because "who called this"
+turned out to be something the recorder couldn't answer at all without
+it — see [docs/07-agent-identity-and-auth.md](docs/07-agent-identity-and-auth.md)
+for four agents sharing one orchestrator process, correctly told apart
+purely by which key each one presents.
 
 ## Running it locally
 
 ```sh
-docker compose up -d
+docker compose up -d gateway mcp_server
 ```
 
 Needs AWS credentials with `bedrock:InvokeModel` for the inference profile
-in `docker-compose.yml`'s `BEDROCK_MODEL_ID`, mounted via `~/.aws`. See
-`docs/06-what-gateway-can-capture.md` for the recorder's full schema if
-you want to query what gets captured yourself:
+in `docker-compose.yml`'s `BEDROCK_MODEL_ID`, mounted via `~/.aws`.
+
+Then register the agents the orchestrator expects (see
+[docs/07-agent-identity-and-auth.md](docs/07-agent-identity-and-auth.md)
+for what each one is restricted to), copy `.env.example` to `.env`, fill
+in the four keys you get back, and bring up the orchestrator:
+
+```sh
+curl -X POST http://localhost:8081/v1/agents/register -d '{"name": "general-assistant"}'
+# repeat for dice-agent, time-currency-agent, storage-ops-agent
+cp .env.example .env   # paste the four api_key values in
+docker compose up -d orchestrator
+```
+
+See `docs/06-what-gateway-can-capture.md` for the recorder's full schema
+if you want to query what gets captured yourself:
 
 ```sh
 sqlite3 gateway/data/gateway_calls.db

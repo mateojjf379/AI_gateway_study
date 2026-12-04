@@ -9,3 +9,7 @@ mcp_server/data/
 __pycache__/
 *.pyc
 .DS_Store
+
+# Real agent API keys — authenticate as a specific registered identity,
+# same trust level as any other credential. Only .env.example is tracked.
+.env

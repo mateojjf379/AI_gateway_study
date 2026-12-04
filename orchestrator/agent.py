@@ -47,6 +47,32 @@ MCP_TASK_MAX_POLL_ATTEMPTS = 10
 BEDROCK_ASYNC_POLL_INTERVAL_SECONDS = 1
 BEDROCK_ASYNC_MAX_POLL_ATTEMPTS = 15
 
+# Four registered agents share this one orchestrator process. Each has its
+# own key (see gateway's POST /v1/agents/register) and its own allowed
+# tool subset — the gateway tells them apart by which key is presented on
+# each call, not by anything the orchestrator says about itself. Three
+# specialized flows below are deliberately restricted to prove this: the
+# dice agent genuinely cannot reach get_s3_bucket_info, etc., regardless of
+# what the model might otherwise want to call.
+AGENTS = {
+    "general": {
+        "api_key": os.environ.get("GENERAL_AGENT_API_KEY", ""),
+        "allowed_tools": None,  # None = no restriction beyond INTERNAL_ONLY_TOOLS
+    },
+    "dice": {
+        "api_key": os.environ.get("DICE_AGENT_API_KEY", ""),
+        "allowed_tools": {"roll_dice"},
+    },
+    "time-currency": {
+        "api_key": os.environ.get("TIME_CURRENCY_AGENT_API_KEY", ""),
+        "allowed_tools": {"get_time", "convert_currency"},
+    },
+    "storage-ops": {
+        "api_key": os.environ.get("STORAGE_OPS_AGENT_API_KEY", ""),
+        "allowed_tools": {"get_s3_bucket_info", "start_integrity_scan"},
+    },
+}
+
 
 def log_event(event: str, trace_id: str, **fields):
     log.info(json.dumps({
@@ -58,14 +84,22 @@ def log_event(event: str, trace_id: str, **fields):
     }))
 
 
-async def discover_tools(trace_id: str) -> tuple[list[dict], ClientSession]:
-    """Returns Bedrock-shaped toolConfig tools list by asking the MCP server what it offers."""
+async def discover_tools(trace_id: str, allowed_tools: set[str] | None = None) -> tuple[list[dict], ClientSession]:
+    """
+    Returns Bedrock-shaped toolConfig tools list by asking the MCP server
+    what it offers. allowed_tools further restricts this per-agent — e.g.
+    the dice agent's key never results in get_s3_bucket_info even being
+    offered to Bedrock as a callable tool, regardless of what the prompt
+    asks for.
+    """
     async with streamable_http_client(MCP_URL) as (read_stream, write_stream):
         async with ClientSession(read_stream, write_stream) as session:
             await session.initialize()
             log_event("mcp_request", trace_id, op="list_tools")
             result = await session.list_tools()
             exposed = [t for t in result.tools if t.name not in INTERNAL_ONLY_TOOLS]
+            if allowed_tools is not None:
+                exposed = [t for t in exposed if t.name in allowed_tools]
             tools = [
                 {
                     "toolSpec": {
@@ -126,7 +160,7 @@ async def call_mcp_tool_with_polling(trace_id: str, name: str, arguments: dict) 
     return result
 
 
-async def call_gateway(trace_id: str, messages: list, tool_config: list[dict]) -> dict:
+async def call_gateway(trace_id: str, messages: list, tool_config: list[dict], api_key: str) -> dict:
     body = {
         "messages": messages,
         "toolConfig": {"tools": tool_config} if tool_config else None,
@@ -134,15 +168,16 @@ async def call_gateway(trace_id: str, messages: list, tool_config: list[dict]) -
     }
     body = {k: v for k, v in body.items() if v is not None}
     log_event("gateway_request", trace_id, body=body)
+    headers = {"X-Trace-Id": trace_id, "Authorization": f"Bearer {api_key}"}
     async with httpx.AsyncClient(timeout=60.0) as client:
-        resp = await client.post(f"{GATEWAY_URL}/v1/converse", json=body, headers={"X-Trace-Id": trace_id})
+        resp = await client.post(f"{GATEWAY_URL}/v1/converse", json=body, headers=headers)
         resp.raise_for_status()
         data = resp.json()
         log_event("gateway_response", trace_id, stop_reason=data.get("stopReason"))
         return data
 
 
-async def call_gateway_async(trace_id: str, messages: list, tool_config: list[dict]) -> dict:
+async def call_gateway_async(trace_id: str, messages: list, tool_config: list[dict], api_key: str) -> dict:
     """
     The Bedrock-side async flow: submit one turn to /v1/converse-async,
     get a request_id back immediately, poll /v1/converse-async/{id} until
@@ -159,16 +194,17 @@ async def call_gateway_async(trace_id: str, messages: list, tool_config: list[di
     }
     body = {k: v for k, v in body.items() if v is not None}
     log_event("gateway_request", trace_id, body=body, mode="async")
+    headers = {"X-Trace-Id": trace_id, "Authorization": f"Bearer {api_key}"}
 
     async with httpx.AsyncClient(timeout=30.0) as client:
-        resp = await client.post(f"{GATEWAY_URL}/v1/converse-async", json=body, headers={"X-Trace-Id": trace_id})
+        resp = await client.post(f"{GATEWAY_URL}/v1/converse-async", json=body, headers=headers)
         resp.raise_for_status()
         request_id = resp.json()["request_id"]
         log_event("async_bedrock_submit", trace_id, request_id=request_id)
 
         for attempt in range(1, BEDROCK_ASYNC_MAX_POLL_ATTEMPTS + 1):
             await asyncio.sleep(BEDROCK_ASYNC_POLL_INTERVAL_SECONDS)
-            poll_resp = await client.get(f"{GATEWAY_URL}/v1/converse-async/{request_id}")
+            poll_resp = await client.get(f"{GATEWAY_URL}/v1/converse-async/{request_id}", headers=headers)
             poll_resp.raise_for_status()
             status_data = poll_resp.json()
             log_event("async_bedrock_poll", trace_id, request_id=request_id,
@@ -182,15 +218,15 @@ async def call_gateway_async(trace_id: str, messages: list, tool_config: list[di
         raise TimeoutError(f"polling timed out waiting for request_id {request_id}")
 
 
-async def run_conversation_async(prompt: str) -> dict:
+async def run_conversation_async(prompt: str, api_key: str, allowed_tools: set[str] | None = None) -> dict:
     trace_id = str(uuid.uuid4())
     log_event("conversation_start", trace_id, prompt=prompt, mode="async")
 
-    tool_config = await discover_tools(trace_id)
+    tool_config = await discover_tools(trace_id, allowed_tools)
     messages = [{"role": "user", "content": [{"text": prompt}]}]
 
     for turn in range(MAX_TURNS):
-        response = await call_gateway_async(trace_id, messages, tool_config)
+        response = await call_gateway_async(trace_id, messages, tool_config, api_key)
         assistant_message = response["output"]["message"]
         messages.append(assistant_message)
         stop_reason = response.get("stopReason")
@@ -220,15 +256,15 @@ async def run_conversation_async(prompt: str) -> dict:
     return {"trace_id": trace_id, "turns": MAX_TURNS, "answer": None, "note": "max turns reached"}
 
 
-async def run_conversation(prompt: str) -> dict:
+async def run_conversation(prompt: str, api_key: str, allowed_tools: set[str] | None = None) -> dict:
     trace_id = str(uuid.uuid4())
     log_event("conversation_start", trace_id, prompt=prompt)
 
-    tool_config = await discover_tools(trace_id)
+    tool_config = await discover_tools(trace_id, allowed_tools)
     messages = [{"role": "user", "content": [{"text": prompt}]}]
 
     for turn in range(MAX_TURNS):
-        response = await call_gateway(trace_id, messages, tool_config)
+        response = await call_gateway(trace_id, messages, tool_config, api_key)
         assistant_message = response["output"]["message"]
         messages.append(assistant_message)
         stop_reason = response.get("stopReason")
@@ -258,7 +294,7 @@ async def run_conversation(prompt: str) -> dict:
     return {"trace_id": trace_id, "turns": MAX_TURNS, "answer": None, "note": "max turns reached"}
 
 
-async def call_gateway_stream(trace_id: str, messages: list, tool_config: list[dict]):
+async def call_gateway_stream(trace_id: str, messages: list, tool_config: list[dict], api_key: str):
     """
     Opens one streamed turn against the gateway. Forwards every raw event
     onward as it arrives (yielded as ("raw", event)) while accumulating the
@@ -281,7 +317,8 @@ async def call_gateway_stream(trace_id: str, messages: list, tool_config: list[d
 
     async with httpx.AsyncClient(timeout=60.0) as client:
         async with client.stream(
-            "POST", f"{GATEWAY_URL}/v1/converse-stream", json=body, headers={"X-Trace-Id": trace_id}
+            "POST", f"{GATEWAY_URL}/v1/converse-stream", json=body,
+            headers={"X-Trace-Id": trace_id, "Authorization": f"Bearer {api_key}"},
         ) as resp:
             async for line in resp.aiter_lines():
                 if not line:
@@ -331,18 +368,18 @@ async def call_gateway_stream(trace_id: str, messages: list, tool_config: list[d
     yield ("final", {"message": {"role": "assistant", "content": content}, "stop_reason": stop_reason})
 
 
-async def run_conversation_stream(prompt: str):
+async def run_conversation_stream(prompt: str, api_key: str, allowed_tools: set[str] | None = None):
     trace_id = str(uuid.uuid4())
     log_event("conversation_start", trace_id, prompt=prompt, mode="stream")
     yield json.dumps({"event": "conversation_start", "trace_id": trace_id}).encode() + b"\n"
 
-    tool_config = await discover_tools(trace_id)
+    tool_config = await discover_tools(trace_id, allowed_tools)
     messages = [{"role": "user", "content": [{"text": prompt}]}]
 
     for turn in range(MAX_TURNS):
         assistant_message = None
         stop_reason = None
-        async for kind, payload in call_gateway_stream(trace_id, messages, tool_config):
+        async for kind, payload in call_gateway_stream(trace_id, messages, tool_config, api_key):
             if kind == "raw":
                 yield json.dumps({"event": "model_chunk", "turn": turn, "data": payload}).encode() + b"\n"
             else:
@@ -389,17 +426,42 @@ class ChatRequest(BaseModel):
 
 @app.post("/chat")
 async def chat(req: ChatRequest):
-    return await run_conversation(req.prompt)
+    return await run_conversation(req.prompt, AGENTS["general"]["api_key"], AGENTS["general"]["allowed_tools"])
 
 
 @app.post("/chat/stream")
 async def chat_stream(req: ChatRequest):
-    return StreamingResponse(run_conversation_stream(req.prompt), media_type="application/x-ndjson")
+    return StreamingResponse(
+        run_conversation_stream(req.prompt, AGENTS["general"]["api_key"], AGENTS["general"]["allowed_tools"]),
+        media_type="application/x-ndjson",
+    )
 
 
 @app.post("/chat/async")
 async def chat_async(req: ChatRequest):
-    return await run_conversation_async(req.prompt)
+    return await run_conversation_async(req.prompt, AGENTS["general"]["api_key"], AGENTS["general"]["allowed_tools"])
+
+
+# Three specialized agents sharing this one orchestrator process — each
+# uses its own registered key and its own restricted tool subset (see the
+# AGENTS dict above). The gateway attributes every call correctly purely
+# from which key arrives with it, not from anything these routes say.
+@app.post("/agents/dice/chat")
+async def chat_dice(req: ChatRequest):
+    agent = AGENTS["dice"]
+    return await run_conversation(req.prompt, agent["api_key"], agent["allowed_tools"])
+
+
+@app.post("/agents/time-currency/chat")
+async def chat_time_currency(req: ChatRequest):
+    agent = AGENTS["time-currency"]
+    return await run_conversation(req.prompt, agent["api_key"], agent["allowed_tools"])
+
+
+@app.post("/agents/storage-ops/chat")
+async def chat_storage_ops(req: ChatRequest):
+    agent = AGENTS["storage-ops"]
+    return await run_conversation(req.prompt, agent["api_key"], agent["allowed_tools"])
 
 
 @app.get("/health")

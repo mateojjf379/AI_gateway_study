@@ -9,12 +9,18 @@ matter and it keeps the design simple. A production gateway at real scale
 would publish an event and let a separate consumer write it instead, so
 recording never adds latency to the hot path.
 """
+import hashlib
 import json
 import os
 import sqlite3
 from datetime import datetime, timezone
 
 DB_PATH = os.environ.get("RECORDER_DB_PATH", "/data/gateway_calls.db")
+
+
+def hash_api_key(raw_key: str) -> str:
+    """Shared so app.py's registration endpoint and its auth dependency hash identically."""
+    return hashlib.sha256(raw_key.encode()).hexdigest()
 
 
 def init_db():
@@ -54,10 +60,26 @@ def init_db():
         "status": "ALTER TABLE calls ADD COLUMN status TEXT NOT NULL DEFAULT 'completed'",
         "submitted_at": "ALTER TABLE calls ADD COLUMN submitted_at TEXT",
         "completed_at": "ALTER TABLE calls ADD COLUMN completed_at TEXT",
+        "agent_id": "ALTER TABLE calls ADD COLUMN agent_id TEXT",
     }
     for col, ddl in migrations.items():
         if col not in existing_cols:
             conn.execute(ddl)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_calls_agent_id ON calls(agent_id)")
+
+    # agents: who's allowed to call this gateway at all. Each registered
+    # agent gets its own key — even when several agents share one
+    # orchestrator process, the key presented on each call is what lets the
+    # gateway tell them apart, not anything the caller merely claims to be.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS agents (
+            agent_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            api_key_hash TEXT NOT NULL UNIQUE,
+            created_at TEXT NOT NULL,
+            revoked_at TEXT
+        )
+    """)
 
     # chunks: the raw event-by-event record for streaming calls, one row per
     # Bedrock converse_stream event. Joined back to its parent `calls` row by
@@ -89,9 +111,13 @@ def init_db():
             created_at TEXT NOT NULL,
             completed_at TEXT,
             status TEXT NOT NULL DEFAULT 'processing',
-            item_count INTEGER NOT NULL
+            item_count INTEGER NOT NULL,
+            agent_id TEXT
         )
     """)
+    batches_cols = {row[1] for row in conn.execute("PRAGMA table_info(batches)").fetchall()}
+    if "agent_id" not in batches_cols:
+        conn.execute("ALTER TABLE batches ADD COLUMN agent_id TEXT")
     conn.execute("""
         CREATE TABLE IF NOT EXISTS batch_items (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -108,11 +134,33 @@ def init_db():
     conn.close()
 
 
-def create_batch(batch_id: str, created_at: str, prompts: list[str]):
+def create_agent(agent_id: str, name: str, api_key_hash: str, created_at: str):
     conn = sqlite3.connect(DB_PATH)
     conn.execute(
-        "INSERT INTO batches (batch_id, created_at, status, item_count) VALUES (?, ?, 'processing', ?)",
-        (batch_id, created_at, len(prompts)),
+        "INSERT INTO agents (agent_id, name, api_key_hash, created_at) VALUES (?, ?, ?, ?)",
+        (agent_id, name, api_key_hash, created_at),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_agent_by_key_hash(api_key_hash: str) -> dict | None:
+    conn = sqlite3.connect(DB_PATH)
+    row = conn.execute(
+        "SELECT agent_id, name, created_at, revoked_at FROM agents WHERE api_key_hash = ?",
+        (api_key_hash,),
+    ).fetchone()
+    conn.close()
+    if not row or row[3] is not None:  # revoked
+        return None
+    return {"agent_id": row[0], "name": row[1], "created_at": row[2]}
+
+
+def create_batch(batch_id: str, created_at: str, prompts: list[str], agent_id: str | None = None):
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(
+        "INSERT INTO batches (batch_id, created_at, status, item_count, agent_id) VALUES (?, ?, 'processing', ?, ?)",
+        (batch_id, created_at, len(prompts), agent_id),
     )
     conn.executemany(
         "INSERT INTO batch_items (batch_id, item_index, prompt, status) VALUES (?, ?, ?, 'pending')",
@@ -144,7 +192,7 @@ def complete_batch(batch_id: str):
 def get_batch(batch_id: str) -> dict | None:
     conn = sqlite3.connect(DB_PATH)
     batch_row = conn.execute(
-        "SELECT batch_id, created_at, completed_at, status, item_count FROM batches WHERE batch_id = ?",
+        "SELECT batch_id, created_at, completed_at, status, item_count, agent_id FROM batches WHERE batch_id = ?",
         (batch_id,),
     ).fetchone()
     if not batch_row:
@@ -161,6 +209,7 @@ def get_batch(batch_id: str) -> dict | None:
         "completed_at": batch_row[2],
         "status": batch_row[3],
         "item_count": batch_row[4],
+        "agent_id": batch_row[5],
         "items": [
             {"item_index": r[0], "prompt": r[1], "status": r[2], "response": r[3], "completed_at": r[4]}
             for r in item_rows
@@ -181,24 +230,25 @@ def record_call(
     error: str | None = None,
     mode: str = "sync",
     ttft_ms: int | None = None,
+    agent_id: str | None = None,
 ):
     conn = sqlite3.connect(DB_PATH)
     conn.execute(
         """INSERT INTO calls
            (trace_id, ts, model_id, mode, request_json, response_json,
-            stop_reason, input_tokens, output_tokens, duration_ms, ttft_ms, error)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            stop_reason, input_tokens, output_tokens, duration_ms, ttft_ms, error, agent_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             trace_id, ts, model_id, mode, json.dumps(request),
             json.dumps(response) if response is not None else None,
-            stop_reason, input_tokens, output_tokens, duration_ms, ttft_ms, error,
+            stop_reason, input_tokens, output_tokens, duration_ms, ttft_ms, error, agent_id,
         ),
     )
     conn.commit()
     conn.close()
 
 
-def create_async_call(trace_id: str, ts: str, model_id: str, request: dict) -> int:
+def create_async_call(trace_id: str, ts: str, model_id: str, request: dict, agent_id: str | None = None) -> int:
     """
     Insert a pending row for a Bedrock call being handled asynchronously —
     the first real use of calls.status/submitted_at/completed_at. The
@@ -208,9 +258,9 @@ def create_async_call(trace_id: str, ts: str, model_id: str, request: dict) -> i
     """
     conn = sqlite3.connect(DB_PATH)
     cur = conn.execute(
-        """INSERT INTO calls (trace_id, ts, model_id, mode, request_json, status, submitted_at)
-           VALUES (?, ?, ?, 'async', ?, 'processing', ?)""",
-        (trace_id, ts, model_id, json.dumps(request), ts),
+        """INSERT INTO calls (trace_id, ts, model_id, mode, request_json, status, submitted_at, agent_id)
+           VALUES (?, ?, ?, 'async', ?, 'processing', ?, ?)""",
+        (trace_id, ts, model_id, json.dumps(request), ts, agent_id),
     )
     call_id = cur.lastrowid
     conn.commit()
@@ -246,7 +296,7 @@ def get_async_call(call_id: int) -> dict | None:
     conn = sqlite3.connect(DB_PATH)
     row = conn.execute(
         """SELECT id, trace_id, model_id, status, submitted_at, completed_at,
-           response_json, stop_reason, input_tokens, output_tokens, duration_ms, error
+           response_json, stop_reason, input_tokens, output_tokens, duration_ms, error, agent_id
            FROM calls WHERE id = ? AND mode = 'async'""",
         (call_id,),
     ).fetchone()
@@ -258,7 +308,7 @@ def get_async_call(call_id: int) -> dict | None:
         "submitted_at": row[4], "completed_at": row[5],
         "response": json.loads(row[6]) if row[6] else None,
         "stop_reason": row[7], "input_tokens": row[8], "output_tokens": row[9],
-        "duration_ms": row[10], "error": row[11],
+        "duration_ms": row[10], "error": row[11], "agent_id": row[12],
     }
 
 

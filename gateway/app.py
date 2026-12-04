@@ -13,13 +13,14 @@ import asyncio
 import json
 import logging
 import os
+import secrets
 import sys
 import time
 import uuid
 from datetime import datetime, timezone
 
 import boto3
-from fastapi import FastAPI, Header, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 import recorder
@@ -32,6 +33,27 @@ bedrock = boto3.client("bedrock-runtime", region_name=os.environ.get("AWS_REGION
 MODEL_ID = os.environ.get("BEDROCK_MODEL_ID", "anthropic.claude-3-5-sonnet-20241022-v2:0")
 
 recorder.init_db()
+
+
+def require_agent(authorization: str | None = Header(default=None)) -> dict:
+    """
+    FastAPI dependency: every data-plane endpoint requires a valid
+    `Authorization: Bearer <key>` header. The key itself — not anything the
+    caller merely claims — is what tells the gateway which agent this is,
+    even when several agents share one orchestrator process and each
+    presents a different key.
+
+    Registration (/v1/agents/register) is deliberately left open in this
+    project — a real deployment would gate it behind its own admin
+    credential, not let anyone mint themselves a new agent identity.
+    """
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing or malformed Authorization header")
+    raw_key = authorization.removeprefix("Bearer ").strip()
+    agent = recorder.get_agent_by_key_hash(recorder.hash_api_key(raw_key))
+    if not agent:
+        raise HTTPException(status_code=401, detail="Invalid or revoked API key")
+    return agent
 
 
 def log_event(event: str, trace_id: str, **fields):
@@ -55,12 +77,27 @@ def build_kwargs(body: dict) -> dict:
     return kwargs
 
 
+@app.post("/v1/agents/register")
+async def register_agent(request: Request):
+    body = await request.json()
+    name = body["name"]
+    agent_id = str(uuid.uuid4())[:12]
+    raw_key = secrets.token_urlsafe(32)
+    ts = datetime.now(timezone.utc).isoformat()
+    recorder.create_agent(agent_id, name, recorder.hash_api_key(raw_key), ts)
+    log_event("agent_registered", agent_id, name=name)
+    # api_key is returned exactly once, here — only its hash is ever stored.
+    return JSONResponse(content={"agent_id": agent_id, "name": name, "api_key": raw_key})
+
+
 @app.post("/v1/converse")
-async def converse(request: Request, x_trace_id: str | None = Header(default=None)):
+async def converse(request: Request, x_trace_id: str | None = Header(default=None),
+                    agent: dict = Depends(require_agent)):
     trace_id = x_trace_id or str(uuid.uuid4())
     body = await request.json()
 
-    log_event("inbound_request", trace_id, model=MODEL_ID, request=body)
+    log_event("inbound_request", trace_id, model=MODEL_ID, request=body,
+              agent_id=agent["agent_id"], agent_name=agent["name"])
 
     kwargs = build_kwargs(body)
 
@@ -78,6 +115,7 @@ async def converse(request: Request, x_trace_id: str | None = Header(default=Non
             trace_id=trace_id, ts=ts, model_id=MODEL_ID, request=body, response=response,
             stop_reason=response.get("stopReason"), input_tokens=usage.get("inputTokens"),
             output_tokens=usage.get("outputTokens"), duration_ms=duration_ms,
+            agent_id=agent["agent_id"],
         )
         return JSONResponse(content=response, headers={"X-Trace-Id": trace_id})
     except Exception as e:
@@ -85,16 +123,19 @@ async def converse(request: Request, x_trace_id: str | None = Header(default=Non
         log_event("model_error", trace_id, error=str(e), duration_ms=duration_ms)
         recorder.record_call(
             trace_id=trace_id, ts=ts, model_id=MODEL_ID, request=body,
-            duration_ms=duration_ms, error=str(e),
+            duration_ms=duration_ms, error=str(e), agent_id=agent["agent_id"],
         )
         return JSONResponse(status_code=502, content={"error": str(e)}, headers={"X-Trace-Id": trace_id})
 
 
 @app.post("/v1/converse-stream")
-async def converse_stream_endpoint(request: Request, x_trace_id: str | None = Header(default=None)):
+async def converse_stream_endpoint(request: Request, x_trace_id: str | None = Header(default=None),
+                                    agent: dict = Depends(require_agent)):
     trace_id = x_trace_id or str(uuid.uuid4())
     body = await request.json()
-    log_event("inbound_request", trace_id, model=MODEL_ID, request=body, mode="stream")
+    agent_id = agent["agent_id"]
+    log_event("inbound_request", trace_id, model=MODEL_ID, request=body, mode="stream",
+              agent_id=agent_id, agent_name=agent["name"])
 
     kwargs = build_kwargs(body)
 
@@ -183,14 +224,14 @@ async def converse_stream_endpoint(request: Request, x_trace_id: str | None = He
                 trace_id=trace_id, ts=ts_submit, model_id=MODEL_ID, request=body, response=reconstructed,
                 stop_reason=stop_reason, input_tokens=usage.get("inputTokens"),
                 output_tokens=usage.get("outputTokens"), duration_ms=duration_ms,
-                ttft_ms=ttft_ms, mode="stream",
+                ttft_ms=ttft_ms, mode="stream", agent_id=agent_id,
             )
         except Exception as e:
             duration_ms = round((time.time() - t0) * 1000)
             log_event("model_error", trace_id, error=str(e), duration_ms=duration_ms, mode="stream")
             recorder.record_call(
                 trace_id=trace_id, ts=ts_submit, model_id=MODEL_ID, request=body,
-                duration_ms=duration_ms, error=str(e), mode="stream",
+                duration_ms=duration_ms, error=str(e), mode="stream", agent_id=agent_id,
             )
             yield json.dumps({"error": str(e)}).encode() + b"\n"
 
@@ -235,14 +276,14 @@ async def _process_batch(batch_id: str, prompts: list[str]):
 
 
 @app.post("/v1/batch")
-async def submit_batch(request: Request):
+async def submit_batch(request: Request, agent: dict = Depends(require_agent)):
     body = await request.json()
     prompts = body["prompts"]
     batch_id = str(uuid.uuid4())
     ts = datetime.now(timezone.utc).isoformat()
 
-    recorder.create_batch(batch_id, ts, prompts)
-    log_event("batch_submitted", batch_id, item_count=len(prompts))
+    recorder.create_batch(batch_id, ts, prompts, agent_id=agent["agent_id"])
+    log_event("batch_submitted", batch_id, item_count=len(prompts), agent_id=agent["agent_id"])
 
     task = asyncio.create_task(_process_batch(batch_id, prompts))
     _background_batch_tasks.add(task)
@@ -252,7 +293,7 @@ async def submit_batch(request: Request):
 
 
 @app.get("/v1/batch/{batch_id}")
-async def get_batch_status(batch_id: str):
+async def get_batch_status(batch_id: str, agent: dict = Depends(require_agent)):
     batch = recorder.get_batch(batch_id)
     if not batch:
         return JSONResponse(status_code=404, content={"error": f"unknown batch_id: {batch_id}"})
@@ -295,15 +336,17 @@ async def _process_async_call(call_id: int, trace_id: str, kwargs: dict):
 
 
 @app.post("/v1/converse-async")
-async def submit_async_call(request: Request, x_trace_id: str | None = Header(default=None)):
+async def submit_async_call(request: Request, x_trace_id: str | None = Header(default=None),
+                             agent: dict = Depends(require_agent)):
     trace_id = x_trace_id or str(uuid.uuid4())
     body = await request.json()
     ts = datetime.now(timezone.utc).isoformat()
-    log_event("inbound_request", trace_id, model=MODEL_ID, request=body, mode="async")
+    log_event("inbound_request", trace_id, model=MODEL_ID, request=body, mode="async",
+              agent_id=agent["agent_id"], agent_name=agent["name"])
 
     kwargs = build_kwargs(body)
-    call_id = recorder.create_async_call(trace_id, ts, MODEL_ID, body)
-    log_event("async_bedrock_submitted", trace_id, request_id=call_id)
+    call_id = recorder.create_async_call(trace_id, ts, MODEL_ID, body, agent_id=agent["agent_id"])
+    log_event("async_bedrock_submitted", trace_id, request_id=call_id, agent_id=agent["agent_id"])
 
     task = asyncio.create_task(_process_async_call(call_id, trace_id, kwargs))
     _background_async_calls.add(task)
@@ -314,7 +357,7 @@ async def submit_async_call(request: Request, x_trace_id: str | None = Header(de
 
 
 @app.get("/v1/converse-async/{request_id}")
-async def get_async_call_status(request_id: int):
+async def get_async_call_status(request_id: int, agent: dict = Depends(require_agent)):
     call = recorder.get_async_call(request_id)
     if not call:
         return JSONResponse(status_code=404, content={"error": f"unknown request_id: {request_id}"})

@@ -27,6 +27,7 @@ the logs are the live stream; the DB is the queryable archive.
 | `error` | on failure | the exception string, when Bedrock itself errored |
 | `status` | **async only** | `"processing"`, `"completed"`, or `"failed"` — this is a real two-phase field for async rows, not a placeholder; sync/stream rows just leave it at its default (`"completed"`) since they're written after the fact anyway |
 | `submitted_at` / `completed_at` | **async only** | set at submission and again (independently) at completion — see [04-async-bedrock-flow.md](04-async-bedrock-flow.md) for a trace where these are genuinely far enough apart to matter |
+| `agent_id` | always (once auth existed) | which registered agent made this call, resolved from its API key — `NULL` on any row recorded before authentication was added; see [07-agent-identity-and-auth.md](07-agent-identity-and-auth.md) |
 
 These three columns sat unused through this project's first few iterations
 — flagged honestly in an earlier version of this doc as "defined,
@@ -48,6 +49,20 @@ Bedrock produced it, fragment by fragment — including the "not valid JSON
 yet" intermediate states of a streamed tool call's input (see
 [02-streaming-flow.md](02-streaming-flow.md)).
 
+## `agents` — who's allowed to call this gateway at all
+
+| Column | Meaning |
+|---|---|
+| `agent_id` | primary key, generated at registration |
+| `name` | human-readable label — **not** unique; only `agent_id` and the key itself actually identify an agent (see [07-agent-identity-and-auth.md](07-agent-identity-and-auth.md) for why this matters in practice) |
+| `api_key_hash` | `sha256` of the real key — the raw key is returned exactly once, at registration, and never stored |
+| `created_at` | registration time |
+| `revoked_at` | `NULL` unless revoked; a revoked agent's key stops authenticating immediately |
+
+This is the one table that doesn't fit the request/response shape every
+other table here follows — it's not a record of a call, it's the
+authorization check every other endpoint runs before doing anything else.
+
 ## `batches` — one row per submitted batch job
 
 | Column | Meaning |
@@ -57,6 +72,7 @@ yet" intermediate states of a streamed tool call's input (see
 | `completed_at` | set only once every item has finished — `NULL` while still processing |
 | `status` | `"processing"` or `"completed"` |
 | `item_count` | how many prompts were in the batch |
+| `agent_id` | which registered agent submitted this batch — see [07-agent-identity-and-auth.md](07-agent-identity-and-auth.md) |
 
 ## `batch_items` — one row per prompt within a batch
 
@@ -114,6 +130,7 @@ one event per line:
 | `model_error` | Bedrock threw |
 | `batch_submitted` / `batch_item_completed` / `batch_item_failed` / `batch_completed` | the batch lifecycle |
 | `async_bedrock_submitted` | a `POST /v1/converse-async` call was accepted and queued — fires before Bedrock is touched |
+| `agent_registered` | a new agent completed `POST /v1/agents/register` |
 
 The logs are useful for watching things happen live (`docker compose logs
 -f gateway`); the SQLite tables are useful for asking questions about the

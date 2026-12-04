@@ -29,6 +29,10 @@ services:
     environment:
       - GATEWAY_URL=http://gateway:8080
       - MCP_URL=http://mcp_server:8000/mcp
+      - GENERAL_AGENT_API_KEY=${GENERAL_AGENT_API_KEY}
+      - DICE_AGENT_API_KEY=${DICE_AGENT_API_KEY}
+      - TIME_CURRENCY_AGENT_API_KEY=${TIME_CURRENCY_AGENT_API_KEY}
+      - STORAGE_OPS_AGENT_API_KEY=${STORAGE_OPS_AGENT_API_KEY}
     depends_on:
       - gateway
       - mcp_server

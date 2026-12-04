@@ -39,6 +39,11 @@ principle; the same shape of walkthrough would apply to any LLM gateway.
 6. **[What the gateway can capture](06-what-gateway-can-capture.md)** — a
    reference of every field the recorder actually stores, table by table,
    with which mode populates it and when.
+7. **[Agent identity and authentication](07-agent-identity-and-auth.md)** —
+   none of the above could say *who* made a call until this one. Real API
+   keys, four registered agents sharing one orchestrator process, and
+   proof the gateway tells them apart — including a request that fails
+   precisely because an agent's key restricts it to the wrong tools.
 
 ## The one-sentence mental model
 
@@ -50,4 +55,6 @@ whatever Bedrock said. Four different ways to open that conversation
 (`/v1/converse`, `/v1/converse-stream`, `/v1/converse-async`, `/v1/batch`)
 all funnel through this same chokepoint, which is what makes it possible
 to capture everything in one place regardless of which shape the call
-took.
+took — and, since every one of those endpoints now requires a registered
+agent's API key, that includes capturing *who* opened it, not just what
+happened.
